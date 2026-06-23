@@ -14,14 +14,36 @@ import json
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from typing import Optional, List, Dict, Any, Union
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import mlx_lm
+from mlx_lm import generate as mlx_generate, stream_generate as mlx_stream_generate
+from mlx_lm.sample_utils import make_sampler
 from pydantic import BaseModel, ValidationError
+
+
+# ─── Structured Logger ──────────────────────────────────────────────────────────
+
+
+def log(level: str, message: str, **extra: Any) -> None:
+    """Print a structured log line with timestamp, level, and optional fields."""
+    ts = time.strftime("[%Y-%m-%d %H:%M:%S]")
+    parts = [f"{ts} {level} {message}"]
+    for k, v in extra.items():
+        parts.append(f"{k}={v!r}")
+    print(" ".join(parts))
+
+
+def log_exception(label: str, exc: BaseException) -> str:
+    """Format an exception with full traceback and return the string."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log("ERROR", f"{label}: {exc}", traceback=tb.strip())
+    return str(exc)
 
 
 # ─── Configuration ───────────────────────────────────────────────────────────
@@ -49,7 +71,7 @@ def load_config(path: str = "config.json") -> ServerConfig:
         temperature=cfg.get("temperature"),
         top_p=cfg.get("top_p"),
         host=cfg.get("host", "localhost"),
-        port=cfg.get("port", 8080),
+        port=cfg.get("port", 8000),
     )
 
 
@@ -204,32 +226,44 @@ def _build_prompt_fallback(messages: List[Dict[str, Any]]) -> str:
 # ─── Generation ──────────────────────────────────────────────────────────────
 
 
-def _gen_kwargs(request: AnthropicRequest, config: ServerConfig) -> Dict[str, Any]:
-    """Build generation kwargs, filtering out None values."""
-    return {
-        "model": model_loader._model,
-        "tokenizer": model_loader._tokenizer,
-        "max_tokens": min(request.max_tokens, config.max_tokens),
-        "temperature": request.temperature or config.temperature,
-        "top_p": request.top_p or config.top_p,
-    }
+def _make_sampler(temperature: Optional[float], top_p: Optional[float]):
+    """Create an MLX sampler from temperature/top_p, falling back to argmax."""
+    temp = temperature if temperature is not None else 0.0
+    top = top_p if top_p is not None else 0.0
+    return make_sampler(temp=temp, top_p=top)
 
 
 def generate_text(config: ServerConfig, prompt: str, request: AnthropicRequest) -> str:
     """Generate text using the MLX model (non-streaming)."""
-    kwargs = _gen_kwargs(request, config)
-    kwargs["prompt"] = prompt
-    return mlx_lm.generate(**{k: v for k, v in kwargs.items() if v is not None})
+    sampler = _make_sampler(request.temperature, config.temperature)
+    try:
+        return mlx_generate(
+            model=model_loader._model,
+            tokenizer=model_loader._tokenizer,
+            prompt=prompt,
+            max_tokens=min(request.max_tokens, config.max_tokens),
+            sampler=sampler,
+        )
+    except Exception as e:
+        log_exception("mlx_generate", e)
+        raise
 
 
 def stream_tokens(config: ServerConfig, prompt: str, request: AnthropicRequest):
     """Generator that yields tokens from the MLX model (streaming)."""
-    kwargs = _gen_kwargs(request, config)
-    kwargs["prompt"] = prompt
-    for token in mlx_lm.stream_generate(
-        **{k: v for k, v in kwargs.items() if v is not None}
-    ):
-        yield token
+    sampler = _make_sampler(request.temperature, config.temperature)
+    try:
+        for token in mlx_stream_generate(
+            model=model_loader._model,
+            tokenizer=model_loader._tokenizer,
+            prompt=prompt,
+            max_tokens=min(request.max_tokens, config.max_tokens),
+            sampler=sampler,
+        ):
+            yield token
+    except Exception as e:
+        log_exception("mlx_stream_generate", e)
+        raise
 
 
 # ─── SSE Handling ────────────────────────────────────────────────────────────
@@ -289,8 +323,8 @@ def emit_streaming_response(
                 })))
                 writer.flush()
     except Exception as e:
-        print(f"[ERROR] Streaming error: {e}")
-        full_text = f"Error: {str(e)}"
+        log_exception("stream_delta", e)
+        full_text = f"Error: {e}"
 
     # Update accumulated text in the initial message_start (mutated in-place)
     # (The client already received the initial empty content; this is for completeness)
@@ -321,9 +355,8 @@ class AnthropicHandler(BaseHTTPRequestHandler):
     config: ServerConfig = None
 
     def log_message(self, format, *args):
-        """Custom log format with timestamp."""
-        ts = time.strftime("[%Y-%m-%d %H:%M:%S]")
-        print(f"[{ts}] {self.client_address[0]} - {format % args}")
+        """Suppress default stderr logging; we use structured log()."""
+        pass
 
     def _write_headers(self, status_code: int, is_stream: bool):
         """Write HTTP status and headers."""
@@ -352,10 +385,18 @@ class AnthropicHandler(BaseHTTPRequestHandler):
         })
 
     def do_POST(self):
-        """Handle POST /v1/messages."""
+        """Handle POST /v1/messages with structured logging."""
+        request_id = str(uuid.uuid4())
+        start = time.monotonic()
+
         parsed = urlparse(self.path)
+        query_params = parse_qs(parsed.query)
+        ip = self.client_address[0]
+
+        log("REQUEST", f"{request_id} {self.command} {self.path}", ip=ip)
 
         if parsed.path != "/v1/messages":
+            log("RESPONSE", f"{request_id} 404 {parsed.path}")
             self._handle_error(404, "not_found", "Endpoint not found. Use /v1/messages")
             return
 
@@ -363,10 +404,23 @@ class AnthropicHandler(BaseHTTPRequestHandler):
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length)
 
+        # Log request summary (truncate large bodies to avoid flooding logs)
+        body_preview = ""
+        if body:
+            try:
+                preview = json.loads(body)[:1024]  # type: ignore
+                msg_count = len(preview.get("messages", []))
+                body_preview = f"messages={msg_count}"
+            except Exception:
+                body_preview = f"raw={content_length}b"
+        log("BODY", f"{request_id} {body_preview}")
+
         # Parse JSON
         try:
             request_dict = json.loads(body)
         except json.JSONDecodeError as e:
+            elapsed = time.monotonic() - start
+            log("ERROR", f"{request_id} Invalid JSON: {e}", elapsed_ms=round(elapsed * 1000))
             self._handle_error(400, "invalid_request", f"Invalid JSON: {e}")
             return
 
@@ -374,17 +428,31 @@ class AnthropicHandler(BaseHTTPRequestHandler):
         try:
             request = AnthropicRequest(**request_dict)
         except ValidationError as e:
+            elapsed = time.monotonic() - start
+            log("ERROR", f"{request_id} Validation failed: {e}", elapsed_ms=round(elapsed * 1000))
             self._handle_error(400, "invalid_request", str(e))
             return
 
+        log("PARSE", f"{request_id} model={request.model} stream={request.stream} max_tokens={request.max_tokens} temperature={request.temperature} top_p={request.top_p} query={query_params}")
+
         # Lazy-load the model on first request
-        model_loader.load(self.config)
+        try:
+            model_loader.load(self.config)
+        except Exception as e:
+            elapsed = time.monotonic() - start
+            log_exception("MODEL_LOAD", e)
+            self._handle_error(500, "server_error", f"Model load failed: {e}")
+            log("RESPONSE", f"{request_id} 500 model_load elapsed_ms={round(elapsed * 1000)}")
+            return
 
         # Build prompt using chat template
         try:
             prompt = build_prompt(self.config, request)
         except Exception as e:
+            elapsed = time.monotonic() - start
+            log_exception("PROMPT_BUILD", e)
             self._handle_error(500, "server_error", f"Prompt build failed: {e}")
+            log("RESPONSE", f"{request_id} 500 prompt_build elapsed_ms={round(elapsed * 1000)}")
             return
 
         # Handle streaming vs. non-streaming
@@ -393,8 +461,10 @@ class AnthropicHandler(BaseHTTPRequestHandler):
                 self._write_headers(200, is_stream=True)
                 emit_streaming_response(self.wfile, self.config, request, prompt)
             except Exception as e:
-                print(f"[ERROR] Streaming failed: {e}")
+                elapsed = time.monotonic() - start
+                log_exception("STREAMING", e)
                 self._handle_error(500, "server_error", f"Streaming: {e}")
+                log("RESPONSE", f"{request_id} 500 streaming elapsed_ms={round(elapsed * 1000)}")
         else:
             try:
                 text = generate_text(self.config, prompt, request)
@@ -404,8 +474,21 @@ class AnthropicHandler(BaseHTTPRequestHandler):
                     content=normalize_assistant_content(text),
                 )
                 self._send_json(200, response.model_dump())
+                elapsed = time.monotonic() - start
+                log("RESPONSE", f"{request_id} 200 {parsed.path} elapsed_ms={round(elapsed * 1000)} tokens={len(text.split())}", status=200)
             except Exception as e:
+                elapsed = time.monotonic() - start
+                log_exception("GENERATION", e)
                 self._handle_error(500, "server_error", f"Generation: {e}")
+                log("RESPONSE", f"{request_id} 500 generation elapsed_ms={round(elapsed * 1000)}")
+
+    def do_HEAD(self):
+        """Handle HEAD requests (e.g. Docker health checks)."""
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._write_headers(200, is_stream=False)
+        else:
+            self._handle_error(404, "not_found", "Not found")
 
     def do_GET(self):
         """Handle GET /health."""
