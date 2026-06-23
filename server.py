@@ -178,23 +178,38 @@ def build_prompt(config: ServerConfig, request: AnthropicRequest) -> str:
     """
     messages = []
 
-    # Add system message if provided in request
-    system_blocks = normalize_system(request.system)
-    if system_blocks:
-        system_text = "".join(
-            b.get("text", "") for b in system_blocks if b.get("type") == "text"
-        )
-        if system_text:
-            messages.append({"role": "system", "content": system_text})
+    # Collect system messages: from request.system, request.messages (role=system), and config
+    system_parts = []
 
-    # Add user messages
+    # 1. Explicit system from request.system
+    system_blocks = normalize_system(request.system)
+    system_parts.extend(
+        b.get("text", "") for b in system_blocks if b.get("type") == "text"
+    )
+
+    # 2. System-role messages embedded in request.messages
+    user_msgs = []
     for msg in request.messages:
+        if msg.role == "system":
+            content_blocks = normalize_user_content(msg.content)
+            system_parts.append(
+                "".join(b.get("text", "") for b in content_blocks if b.get("type") == "text")
+            )
+        else:
+            user_msgs.append(msg)
+
+    # 3. Config system prompt (only if no system provided at all)
+    if not system_parts and config.system_prompt:
+        system_parts.append(config.system_prompt)
+
+    # Build the messages list: system first (if any), then user/assistant
+    if system_parts:
+        messages.append({"role": "system", "content": "\n".join(system_parts)})
+
+    # Add remaining user messages (filter out role=system which was handled above)
+    for msg in user_msgs:
         content_blocks = normalize_user_content(msg.content)
         messages.append({"role": msg.role, "content": content_blocks})
-
-    # Apply config system prompt if none provided in request
-    if not request.system and config.system_prompt:
-        messages.insert(0, {"role": "system", "content": config.system_prompt})
 
     # Use the model's chat template
     tokenizer = model_loader._tokenizer
@@ -299,7 +314,7 @@ def emit_streaming_response(
             "content": [],
             "stop_reason": None,
         },
-    })))
+    })).encode("utf-8"))
     writer.flush()
 
     full_text = ""
@@ -308,7 +323,7 @@ def emit_streaming_response(
     writer.write(format_sse_event("content_block_start", json.dumps({
         "type": "content_block_start",
         "content_block": {"type": "text", "index": 0},
-    })))
+    })).encode("utf-8"))
     writer.flush()
 
     try:
@@ -320,7 +335,7 @@ def emit_streaming_response(
                 writer.write(format_sse_event("content_block_delta", json.dumps({
                     "type": "content_block_delta",
                     "delta": {"type": "text", "text": text},
-                })))
+                })).encode("utf-8"))
                 writer.flush()
     except Exception as e:
         log_exception("stream_delta", e)
@@ -337,11 +352,11 @@ def emit_streaming_response(
             "stop_reason": "end_turn",
             "stop_sequence": None,
         },
-    })))
+    })).encode("utf-8"))
     writer.flush()
 
     # 5. message_stop (no-op ping to signal end)
-    writer.write(format_sse_event("event", json.dumps({"type": "ping"})))
+    writer.write(format_sse_event("event", json.dumps({"type": "ping"})).encode("utf-8"))
     writer.flush()
 
 
