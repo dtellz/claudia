@@ -329,7 +329,14 @@ def emit_streaming_response(
     try:
         # 3. Stream tokens as content_block_delta
         for token in stream_tokens(config, prompt, request):
-            text = token if isinstance(token, str) else token.get("text", "")
+            if isinstance(token, str):
+                text = token
+            elif hasattr(token, "text"):
+                text = token.text
+            elif isinstance(token, dict):
+                text = token.get("text", "")
+            else:
+                text = ""
             if text:
                 full_text += text
                 writer.write(format_sse_event("content_block_delta", json.dumps({
