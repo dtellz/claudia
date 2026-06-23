@@ -2,3 +2,4 @@
 CLAUDE.md
 .claude/
 .venv
+__pycache__
